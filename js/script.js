@@ -13,10 +13,13 @@ const CONFIG = {
     pixKey: 'doar.refugiotiare@gmail.com'
 };
 
-// Ajuste o valor abaixo para usar um prefixo único de checkout, por exemplo:
-// const DONATION_CHECKOUT_BASE_URL = 'https://meucheckout.com/pagar?valor=';
-const DONATION_CHECKOUT_BASE_URL = '';
-const DONATION_CHECKOUT_WARNING = 'Atualize os links de checkout antes de finalizar a doação.';
+const PIX_GATEWAY_CONFIG = {
+    minAmount: 20,
+    endpoint: '/.netlify/functions/createPix',
+    description: 'Doação Refúgio da Tia Rê',
+    currency: 'BRL',
+    expirationMinutes: 30
+};
 
 // Estado da aplicação
 let currentTestimonial = 0;
@@ -24,9 +27,20 @@ let currentTransformation = 0;
 let testimonialInterval = null;
 let transformationInterval = null;
 let donationModalElement = null;
-let donationModalOptions = [];
 let lastFocusedElementBeforeDonationModal = null;
 let donationModalInitialized = false;
+let pixDonationForm = null;
+let pixDonationAmountInput = null;
+let pixDonationErrorElement = null;
+let pixResultContainer = null;
+let pixQrImageElement = null;
+let pixPayloadElement = null;
+let pixCopyButtonElement = null;
+let pixExpiresElement = null;
+let pixSubmitButton = null;
+let pixPresetButtons = [];
+let pixCurrentAbortController = null;
+let pixLastPayload = '';
 
 // Inicialização quando o DOM estiver carregado
 document.addEventListener('DOMContentLoaded', function() {
@@ -895,11 +909,28 @@ function initializeDonationModal() {
         return;
     }
 
-    donationModalOptions = Array.from(donationModalElement.querySelectorAll('.donation-modal__option'));
+    pixDonationForm = donationModalElement.querySelector('#pixDonationForm');
+    pixDonationAmountInput = donationModalElement.querySelector('#pixDonationAmount');
+    pixDonationErrorElement = donationModalElement.querySelector('#pixDonationError');
+    pixResultContainer = donationModalElement.querySelector('#pixResult');
+    pixQrImageElement = donationModalElement.querySelector('#pixQrImage');
+    pixPayloadElement = donationModalElement.querySelector('#pixPayload');
+    pixCopyButtonElement = donationModalElement.querySelector('#pixCopyButton');
+    pixExpiresElement = donationModalElement.querySelector('#pixExpiresAt');
+    pixSubmitButton = donationModalElement.querySelector('.donation-modal__submit');
+    pixPresetButtons = Array.from(donationModalElement.querySelectorAll('.donation-modal__option[data-amount]'));
 
-    donationModalOptions.forEach(option => {
-        option.addEventListener('click', () => handleDonationOptionSelection(option));
+    if (pixDonationForm) {
+        pixDonationForm.addEventListener('submit', handlePixDonationSubmit);
+    }
+
+    pixPresetButtons.forEach(option => {
+        option.addEventListener('click', () => handleDonationPresetSelection(option));
     });
+
+    if (pixCopyButtonElement) {
+        pixCopyButtonElement.addEventListener('click', handlePixCopyToClipboard);
+    }
 
     const closeTriggers = donationModalElement.querySelectorAll('[data-close-modal]');
 
@@ -914,6 +945,7 @@ function initializeDonationModal() {
     });
 
     donationModalInitialized = true;
+    resetPixModalState();
 }
 
 function openDonationModal() {
@@ -926,6 +958,7 @@ function openDonationModal() {
     }
 
     lastFocusedElementBeforeDonationModal = document.activeElement;
+    resetPixModalState();
 
     donationModalElement.classList.add('is-visible');
     donationModalElement.setAttribute('aria-hidden', 'false');
@@ -943,6 +976,7 @@ function closeDonationModal() {
         return;
     }
 
+    abortPixGenerationRequest();
     donationModalElement.classList.remove('is-visible');
     donationModalElement.setAttribute('aria-hidden', 'true');
     document.body.classList.remove('modal-open');
@@ -953,41 +987,360 @@ function closeDonationModal() {
     }
 }
 
-function handleDonationOptionSelection(optionButton) {
-    const redirectUrl = resolveDonationCheckoutUrl(optionButton);
-
-    if (!redirectUrl) {
-        alert(DONATION_CHECKOUT_WARNING);
-        console.warn('Checkout URL não configurada para o botão de doação.', optionButton);
+function handleDonationPresetSelection(optionButton) {
+    if (!optionButton || !pixDonationAmountInput) {
         return;
     }
 
-    closeDonationModal();
-    window.location.href = redirectUrl;
+    const amount = parseFloat(optionButton.dataset.amount || '');
+
+    if (Number.isNaN(amount)) {
+        return;
+    }
+
+    pixDonationAmountInput.value = amount.toFixed(2);
+    pixDonationAmountInput.focus();
+    clearPixError();
+    hidePixResult();
 }
 
-function resolveDonationCheckoutUrl(optionButton) {
-    if (!optionButton) {
-        return '';
+function handlePixDonationSubmit(event) {
+    event.preventDefault();
+
+    if (!pixDonationAmountInput) {
+        return;
     }
 
-    const directUrl = (optionButton.dataset.checkoutUrl || '').trim();
+    const amount = parseCurrencyValue(pixDonationAmountInput.value);
 
-    if (directUrl) {
-        return directUrl;
+    if (Number.isNaN(amount)) {
+        showPixError('Informe um valor válido.');
+        return;
     }
 
-    if (!DONATION_CHECKOUT_BASE_URL) {
-        return '';
+    if (amount < PIX_GATEWAY_CONFIG.minAmount) {
+        showPixError(`O valor mínimo é de R$ ${PIX_GATEWAY_CONFIG.minAmount.toFixed(2)}.`);
+        return;
     }
 
-    const amount = (optionButton.dataset.amount || '').trim();
+    generatePixForAmount(amount);
+}
 
-    if (!amount) {
-        return '';
+function parseCurrencyValue(rawValue) {
+    if (typeof rawValue === 'number') {
+        return rawValue;
     }
 
-    return DONATION_CHECKOUT_BASE_URL + encodeURIComponent(amount);
+    if (typeof rawValue !== 'string') {
+        return NaN;
+    }
+
+    let sanitizedValue = rawValue.replace(/\s/g, '').trim();
+
+    if (!sanitizedValue) {
+        return NaN;
+    }
+
+    if (sanitizedValue.indexOf(',') >= 0) {
+        sanitizedValue = sanitizedValue.replace(/\./g, '').replace(',', '.');
+    }
+
+    return Number(sanitizedValue);
+}
+
+async function generatePixForAmount(amount) {
+    clearPixError();
+    hidePixResult();
+    setPixLoadingState(true);
+
+    try {
+        const pixResponse = await createPixTransaction(amount);
+        renderPixResult(pixResponse);
+    } catch (error) {
+        if (error.name === 'AbortError') {
+            return;
+        }
+
+        console.error('Erro ao gerar PIX', error);
+        showPixError(error.message || 'Não foi possível gerar o PIX. Tente novamente em instantes.');
+    } finally {
+        setPixLoadingState(false);
+    }
+}
+
+function setPixLoadingState(isLoading) {
+    if (!pixSubmitButton) {
+        return;
+    }
+
+    pixSubmitButton.classList.toggle('is-loading', isLoading);
+    pixSubmitButton.disabled = isLoading;
+}
+
+function showPixError(message) {
+    if (!pixDonationErrorElement) {
+        alert(message);
+        return;
+    }
+
+    if (message === 'Failed to fetch') {
+        message = 'Não foi possível conectar ao servidor de pagamentos. Verifique sua conexão e tente novamente.';
+    }
+
+    pixDonationErrorElement.textContent = message;
+    pixDonationErrorElement.hidden = false;
+}
+
+function clearPixError() {
+    if (!pixDonationErrorElement) {
+        return;
+    }
+
+    pixDonationErrorElement.textContent = '';
+    pixDonationErrorElement.hidden = true;
+}
+
+function hidePixResult() {
+    pixLastPayload = '';
+
+    if (pixResultContainer) {
+        pixResultContainer.hidden = true;
+    }
+
+    if (pixQrImageElement) {
+        pixQrImageElement.hidden = true;
+        pixQrImageElement.removeAttribute('src');
+    }
+
+    if (pixPayloadElement) {
+        pixPayloadElement.value = '';
+    }
+
+    if (pixCopyButtonElement) {
+        pixCopyButtonElement.disabled = true;
+        pixCopyButtonElement.textContent = 'Copiar código PIX';
+    }
+
+    if (pixExpiresElement) {
+        pixExpiresElement.textContent = '';
+    }
+}
+
+function renderPixResult(responseData) {
+    if (!pixResultContainer || !pixPayloadElement) {
+        return;
+    }
+
+    const normalized = normalizePixResponse(responseData);
+
+    if (normalized.qrImageSrc && pixQrImageElement) {
+        pixQrImageElement.src = normalized.qrImageSrc;
+        pixQrImageElement.hidden = false;
+    } else if (pixQrImageElement) {
+        pixQrImageElement.hidden = true;
+    }
+
+    const pixCode = normalized.payload || '';
+    pixLastPayload = pixCode;
+    const payloadToDisplay = pixCode || JSON.stringify(responseData, null, 2);
+    pixPayloadElement.value = payloadToDisplay;
+
+    if (pixCopyButtonElement) {
+        pixCopyButtonElement.disabled = !pixCode;
+    }
+
+    if (pixExpiresElement) {
+        pixExpiresElement.textContent = normalized.expiresAt ? `Expira em: ${normalized.expiresAt}` : '';
+    }
+
+    pixResultContainer.hidden = false;
+}
+
+function pickFirstAvailable(candidates) {
+    for (let i = 0; i < candidates.length; i += 1) {
+        const value = candidates[i];
+        if (value !== undefined && value !== null && value !== '') {
+            return value;
+        }
+    }
+
+    return '';
+}
+
+function normalizePixResponse(responseData) {
+    console.log('🔍 Normalizando resposta PIX:', responseData);
+    
+    const safeResponse = responseData || {};
+    const pixData = safeResponse.pix ||
+        (safeResponse.data && safeResponse.data.pix) ||
+        (safeResponse.transaction && safeResponse.transaction.pix) ||
+        safeResponse;
+
+    console.log('📦 Dados PIX extraídos:', pixData);
+
+    // A API Asset Pagamentos retorna o código EMV em pix.qrcode
+    const payloadCandidate = pickFirstAvailable([
+        pixData && pixData.qrcode,           // Asset Pagamentos usa este campo
+        pixData && pixData.copyPaste,
+        pixData && pixData.copy_paste,
+        pixData && pixData.copyPasteCode,
+        pixData && pixData.payload,
+        pixData && pixData.emv,
+        safeResponse.payload,
+        safeResponse.data && safeResponse.data.payload
+    ]);
+
+    const expiresCandidate = pickFirstAvailable([
+        pixData && pixData.expirationDate,   // Asset Pagamentos usa este campo
+        pixData && pixData.expiresAt,
+        pixData && pixData.expiration,
+        pixData && pixData.expires_in,
+        safeResponse.expires_at,
+        safeResponse.expirationDate
+    ]);
+
+    // A Asset Pagamentos NÃO retorna imagem do QR Code
+    // Vamos gerar usando uma API pública de QR Code
+    let qrImageSrc = '';
+    
+    if (payloadCandidate) {
+        // Gera QR Code usando API pública
+        const encodedPayload = encodeURIComponent(payloadCandidate);
+        qrImageSrc = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodedPayload}`;
+        console.log('✅ QR Code gerado via API pública');
+    }
+
+    console.log('✅ Normalização completa:', {
+        temQrCode: !!qrImageSrc,
+        temPayload: !!payloadCandidate,
+        expiracao: expiresCandidate
+    });
+
+    return {
+        qrImageSrc,
+        payload: payloadCandidate || '',
+        expiresAt: expiresCandidate || ''
+    };
+}
+
+function handlePixCopyToClipboard() {
+    const payload = pixLastPayload || '';
+
+    if (!payload) {
+        return;
+    }
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(payload).then(() => {
+            showPixCopyFeedback();
+        }).catch((error) => {
+            console.warn('Clipboard API falhou, tentando fallback', error);
+            fallbackCopyPayload(payload);
+        });
+    } else {
+        fallbackCopyPayload(payload);
+    }
+}
+
+function fallbackCopyPayload(payload) {
+    const tempArea = document.createElement('textarea');
+    tempArea.value = payload;
+    tempArea.setAttribute('readonly', '');
+    tempArea.style.position = 'absolute';
+    tempArea.style.left = '-9999px';
+    document.body.appendChild(tempArea);
+    tempArea.select();
+    document.execCommand('copy');
+    document.body.removeChild(tempArea);
+    showPixCopyFeedback();
+}
+
+function showPixCopyFeedback() {
+    if (!pixCopyButtonElement) {
+        return;
+    }
+
+    pixCopyButtonElement.textContent = 'Copiado!';
+
+    setTimeout(() => {
+        if (pixCopyButtonElement) {
+            pixCopyButtonElement.textContent = 'Copiar código PIX';
+        }
+    }, 2000);
+}
+
+function resetPixModalState() {
+    if (pixDonationForm) {
+        pixDonationForm.reset();
+    } else if (pixDonationAmountInput) {
+        pixDonationAmountInput.value = '';
+    }
+
+    clearPixError();
+    hidePixResult();
+}
+
+function abortPixGenerationRequest() {
+    if (pixCurrentAbortController) {
+        pixCurrentAbortController.abort();
+        pixCurrentAbortController = null;
+    }
+}
+
+async function createPixTransaction(amount) {
+    abortPixGenerationRequest();
+    pixCurrentAbortController = new AbortController();
+
+    const requestPayload = buildPixRequestPayload(amount);
+
+    try {
+        const response = await fetch(PIX_GATEWAY_CONFIG.endpoint, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify(requestPayload),
+            signal: pixCurrentAbortController.signal
+        });
+
+        const responseBody = await response.json();
+
+        if (!response.ok) {
+            throw new Error(responseBody?.error || responseBody?.message || 'Falha ao gerar o PIX.');
+        }
+
+        return responseBody;
+    } catch (error) {
+        if (error.name === 'AbortError') {
+            throw error;
+        }
+
+        if (error instanceof SyntaxError) {
+            throw new Error('Resposta inválida do servidor de PIX.');
+        }
+
+        throw error;
+    } finally {
+        pixCurrentAbortController = null;
+    }
+}
+
+function buildPixRequestPayload(amount) {
+    const roundedValue = Number(amount.toFixed(2));
+
+    return {
+        amount: roundedValue,
+        currency: PIX_GATEWAY_CONFIG.currency,
+        description: PIX_GATEWAY_CONFIG.description,
+        metadata: {
+            source: 'site_refugio_tia_re',
+            environment: window.location.hostname,
+            generatedAt: new Date().toISOString()
+        },
+        pix: {
+            expirationMinutes: PIX_GATEWAY_CONFIG.expirationMinutes
+        }
+    };
 }
 
 function isDonationModalVisible() {
@@ -1135,9 +1488,6 @@ if ('serviceWorker' in navigator) {
         // navigator.serviceWorker.register('/sw.js');
     });
 }
-
-
-
 
 
 

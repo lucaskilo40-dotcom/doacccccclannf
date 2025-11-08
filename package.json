@@ -1,0 +1,13 @@
+{
+  "name": "refugio-tia-re",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "netlify dev",
+    "serve": "npx serve .",
+    "test-pix": "node test-pix.js"
+  },
+  "devDependencies": {
+    "netlify-cli": "^17.0.0"
+  }
+}
